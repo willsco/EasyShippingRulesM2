@@ -135,10 +135,23 @@ class RuleValidator implements ResetAfterRequestInterface
         }
 
         $key = $ruleId . ':' . spl_object_id($address);
-        if (isset($this->results[$key])) {
-            return $this->results[$key];
-        }
 
+        return $this->results[$key] ?? $this->validate($ruleId, $rule, $address, $key);
+    }
+
+    /**
+     * Validate an active rule, storing the result when results are memoized.
+     *
+     * A rule reached again while it is being validated is a cycle: it is cut as invalid.
+     *
+     * @param int $ruleId
+     * @param Rule $rule
+     * @param AbstractModel $address
+     * @param string $key result key of the rule and address
+     * @return bool
+     */
+    private function validate(int $ruleId, Rule $rule, AbstractModel $address, string $key): bool
+    {
         if (isset($this->validating[$ruleId])) {
             $this->cycleCuts++;
             return false;

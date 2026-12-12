@@ -13,12 +13,12 @@ use Magento\Framework\App\Action\HttpPostActionInterface;
 use Magento\Framework\App\Request\DataPersistorInterface;
 use Magento\Framework\Controller\Result\Redirect;
 use Magento\Framework\Exception\LocalizedException;
-use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Framework\Stdlib\DateTime\Filter\Date as DateFilter;
 use WillSco\EasyShippingRulesM2\Api\Data\RuleInterface;
 use WillSco\EasyShippingRulesM2\Api\RuleRepositoryInterface;
 use WillSco\EasyShippingRulesM2\Block\Adminhtml\Rule\Conditions;
 use WillSco\EasyShippingRulesM2\Controller\Adminhtml\FormDataTrait;
+use WillSco\EasyShippingRulesM2\Controller\Adminhtml\SaveActionTrait;
 use WillSco\EasyShippingRulesM2\Model\Rule;
 use WillSco\EasyShippingRulesM2\Model\Rule\Condition\BetweenOperator;
 use WillSco\EasyShippingRulesM2\Model\Rule\ConditionTypes;
@@ -27,6 +27,7 @@ use WillSco\EasyShippingRulesM2\Model\RuleFactory;
 class Save extends Action implements HttpPostActionInterface
 {
     use FormDataTrait;
+    use SaveActionTrait;
 
     public const ADMIN_RESOURCE = 'WillSco_EasyShippingRulesM2::rule';
     public const PERSISTOR_KEY = 'willsco_esr_rule';
@@ -61,50 +62,65 @@ class Save extends Action implements HttpPostActionInterface
      */
     public function execute()
     {
-        $redirect = $this->resultRedirectFactory->create();
         $data = $this->getRequest()->getPostValue();
         if (!$data) {
-            return $redirect->setPath('*/*/');
+            return $this->resultRedirectFactory->create()->setPath('*/*/');
         }
 
         $id = (int)($data[RuleInterface::RULE_ID] ?? 0);
-        try {
-            /** @var Rule $rule */
-            $rule = $id ? $this->repository->getById($id) : $this->ruleFactory->create();
-            $rule->setName($this->toRequiredString($data[RuleInterface::NAME] ?? '', 'Rule Name'))
-                ->setDescription(trim((string)($data[RuleInterface::DESCRIPTION] ?? '')) ?: null)
-                ->setIsActive((bool)($data[RuleInterface::IS_ACTIVE] ?? true))
-                ->setAmount($this->toNullableFloat($data[RuleInterface::AMOUNT] ?? null))
-                ->setSortOrder((int)($data[RuleInterface::SORT_ORDER] ?? 0))
-                ->setFromDate($this->toDate($data[RuleInterface::FROM_DATE] ?? null, 'Valid From'))
-                ->setToDate($this->toDate($data[RuleInterface::TO_DATE] ?? null, 'Valid To'));
 
-            // Condition inputs are posted as rule[conditions][1--1][...] by the rule editor.
-            if (isset($data['rule']['conditions']) && is_array($data['rule']['conditions'])) {
-                $this->validateTypes($data['rule']['conditions']);
-                $this->validateRanges($data['rule']['conditions']);
-                $rule->loadPost(['conditions' => $data['rule']['conditions']]);
-            }
+        return $this->saveAndRedirect(
+            fn () => $this->saveRule($data, $id)->getId(),
+            $data,
+            $id,
+            __('The rule has been saved.'),
+            __('This rule no longer exists.'),
+            __('Something went wrong while saving the rule.')
+        );
+    }
 
-            $this->repository->save($rule);
-            $this->messageManager->addSuccessMessage(__('The rule has been saved.'));
-            $this->dataPersistor->clear(self::PERSISTOR_KEY);
+    /**
+     * Save the posted rule.
+     *
+     * @param array $data
+     * @param int $id
+     * @return Rule
+     * @throws LocalizedException
+     */
+    private function saveRule(array $data, int $id): Rule
+    {
+        /** @var Rule $rule */
+        $rule = $id ? $this->repository->getById($id) : $this->ruleFactory->create();
+        $rule->setName($this->toRequiredString($data[RuleInterface::NAME] ?? '', 'Rule Name'))
+            ->setDescription(trim((string)($data[RuleInterface::DESCRIPTION] ?? '')) ?: null)
+            ->setIsActive((bool)($data[RuleInterface::IS_ACTIVE] ?? true))
+            ->setAmount($this->toNullableFloat($data[RuleInterface::AMOUNT] ?? null))
+            ->setSortOrder((int)($data[RuleInterface::SORT_ORDER] ?? 0))
+            ->setFromDate($this->toDate($data[RuleInterface::FROM_DATE] ?? null, 'Valid From'))
+            ->setToDate($this->toDate($data[RuleInterface::TO_DATE] ?? null, 'Valid To'));
 
-            if ($this->getRequest()->getParam('back')) {
-                return $redirect->setPath('*/*/edit', ['id' => $rule->getId()]);
-            }
-
-            return $redirect->setPath('*/*/');
-        } catch (NoSuchEntityException $e) {
-            $this->messageManager->addErrorMessage(__('This rule no longer exists.'));
-            return $redirect->setPath('*/*/');
-        } catch (LocalizedException $e) {
-            $this->messageManager->addErrorMessage($e->getMessage());
-        } catch (\Exception $e) {
-            $this->messageManager->addExceptionMessage($e, __('Something went wrong while saving the rule.'));
+        // Condition inputs are posted as rule[conditions][1--1][...] by the rule editor.
+        if (isset($data['rule']['conditions']) && is_array($data['rule']['conditions'])) {
+            $this->validateTypes($data['rule']['conditions']);
+            $this->validateRanges($data['rule']['conditions']);
+            $rule->loadPost(['conditions' => $data['rule']['conditions']]);
         }
 
-        // The conditions editor is not a UI component: it reads what was typed from its own key.
+        $this->repository->save($rule);
+
+        return $rule;
+    }
+
+    /**
+     * Keep the posted data for the form shown after a failed save.
+     *
+     * The conditions editor is not a UI component: it reads what was typed from its own key.
+     *
+     * @param array $data
+     * @return void
+     */
+    protected function persistFormData(array $data): void
+    {
         if (isset($data['rule']['conditions']) && is_array($data['rule']['conditions'])
             && $this->hasAllowedTypes($data['rule']['conditions'])
         ) {
@@ -112,8 +128,6 @@ class Save extends Action implements HttpPostActionInterface
         }
         unset($data['rule']);
         $this->dataPersistor->set(self::PERSISTOR_KEY, $data);
-
-        return $id ? $redirect->setPath('*/*/edit', ['id' => $id]) : $redirect->setPath('*/*/new');
     }
 
     /**

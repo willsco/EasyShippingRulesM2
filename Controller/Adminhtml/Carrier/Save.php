@@ -13,15 +13,16 @@ use Magento\Framework\App\Action\HttpPostActionInterface;
 use Magento\Framework\App\Request\DataPersistorInterface;
 use Magento\Framework\Controller\Result\Redirect;
 use Magento\Framework\Exception\LocalizedException;
-use Magento\Framework\Exception\NoSuchEntityException;
 use WillSco\EasyShippingRulesM2\Api\CarrierRepositoryInterface;
 use WillSco\EasyShippingRulesM2\Api\Data\CarrierInterface;
 use WillSco\EasyShippingRulesM2\Api\Data\CarrierInterfaceFactory;
 use WillSco\EasyShippingRulesM2\Controller\Adminhtml\FormDataTrait;
+use WillSco\EasyShippingRulesM2\Controller\Adminhtml\SaveActionTrait;
 
 class Save extends Action implements HttpPostActionInterface
 {
     use FormDataTrait;
+    use SaveActionTrait;
 
     public const ADMIN_RESOURCE = 'WillSco_EasyShippingRulesM2::carrier';
     public const PERSISTOR_KEY = 'willsco_esr_carrier';
@@ -38,7 +39,7 @@ class Save extends Action implements HttpPostActionInterface
         Context $context,
         private readonly CarrierRepositoryInterface $repository,
         private readonly CarrierInterfaceFactory $carrierFactory,
-        private readonly DataPersistorInterface $dataPersistor
+        protected readonly DataPersistorInterface $dataPersistor
     ) {
         parent::__construct($context);
     }
@@ -50,39 +51,40 @@ class Save extends Action implements HttpPostActionInterface
      */
     public function execute()
     {
-        $redirect = $this->resultRedirectFactory->create();
         $data = $this->getRequest()->getPostValue();
         if (!$data) {
-            return $redirect->setPath('*/*/');
+            return $this->resultRedirectFactory->create()->setPath('*/*/');
         }
 
         $id = (int)($data[CarrierInterface::CARRIER_ID] ?? 0);
-        try {
-            $carrier = $id ? $this->repository->getById($id) : $this->carrierFactory->create();
-            $carrier->setName($this->toRequiredString($data[CarrierInterface::NAME] ?? '', 'Name'))
-                ->setIsActive((bool)($data[CarrierInterface::IS_ACTIVE] ?? true))
-                ->setSortOrder((int)($data[CarrierInterface::SORT_ORDER] ?? 0));
 
-            $this->repository->save($carrier);
-            $this->messageManager->addSuccessMessage(__('The carrier has been saved.'));
-            $this->dataPersistor->clear(self::PERSISTOR_KEY);
+        return $this->saveAndRedirect(
+            fn () => $this->saveCarrier($data, $id)->getId(),
+            $data,
+            $id,
+            __('The carrier has been saved.'),
+            __('This carrier no longer exists.'),
+            __('Something went wrong while saving the carrier.')
+        );
+    }
 
-            if ($this->getRequest()->getParam('back')) {
-                return $redirect->setPath('*/*/edit', ['id' => $carrier->getId()]);
-            }
+    /**
+     * Save the posted carrier.
+     *
+     * @param array $data
+     * @param int $id
+     * @return CarrierInterface
+     * @throws LocalizedException
+     */
+    private function saveCarrier(array $data, int $id): CarrierInterface
+    {
+        $carrier = $id ? $this->repository->getById($id) : $this->carrierFactory->create();
+        $carrier->setName($this->toRequiredString($data[CarrierInterface::NAME] ?? '', 'Name'))
+            ->setIsActive((bool)($data[CarrierInterface::IS_ACTIVE] ?? true))
+            ->setSortOrder((int)($data[CarrierInterface::SORT_ORDER] ?? 0));
 
-            return $redirect->setPath('*/*/');
-        } catch (NoSuchEntityException $e) {
-            $this->messageManager->addErrorMessage(__('This carrier no longer exists.'));
-            return $redirect->setPath('*/*/');
-        } catch (LocalizedException $e) {
-            $this->messageManager->addErrorMessage($e->getMessage());
-        } catch (\Exception $e) {
-            $this->messageManager->addExceptionMessage($e, __('Something went wrong while saving the carrier.'));
-        }
+        $this->repository->save($carrier);
 
-        $this->dataPersistor->set(self::PERSISTOR_KEY, $data);
-
-        return $id ? $redirect->setPath('*/*/edit', ['id' => $id]) : $redirect->setPath('*/*/new');
+        return $carrier;
     }
 }

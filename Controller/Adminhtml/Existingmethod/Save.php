@@ -19,6 +19,7 @@ use WillSco\EasyShippingRulesM2\Api\Data\ExistingMethodInterfaceFactory;
 use WillSco\EasyShippingRulesM2\Api\ExistingMethodRepositoryInterface;
 use WillSco\EasyShippingRulesM2\Api\RuleRepositoryInterface;
 use WillSco\EasyShippingRulesM2\Controller\Adminhtml\FormDataTrait;
+use WillSco\EasyShippingRulesM2\Controller\Adminhtml\SaveActionTrait;
 use WillSco\EasyShippingRulesM2\Model\Source\ActionType;
 use WillSco\EasyShippingRulesM2\Model\Source\CalculationType;
 use WillSco\EasyShippingRulesM2\Model\Source\ShippingMethods;
@@ -26,6 +27,7 @@ use WillSco\EasyShippingRulesM2\Model\Source\ShippingMethods;
 class Save extends Action implements HttpPostActionInterface
 {
     use FormDataTrait;
+    use SaveActionTrait;
 
     public const ADMIN_RESOURCE = 'WillSco_EasyShippingRulesM2::existing_method';
     public const PERSISTOR_KEY = 'willsco_esr_existing_method';
@@ -46,7 +48,7 @@ class Save extends Action implements HttpPostActionInterface
         Context $context,
         private readonly ExistingMethodRepositoryInterface $repository,
         private readonly ExistingMethodInterfaceFactory $methodFactory,
-        private readonly DataPersistorInterface $dataPersistor,
+        protected readonly DataPersistorInterface $dataPersistor,
         private readonly ActionType $actionTypeSource,
         private readonly CalculationType $calculationTypeSource,
         private readonly RuleRepositoryInterface $ruleRepository,
@@ -62,76 +64,74 @@ class Save extends Action implements HttpPostActionInterface
      */
     public function execute()
     {
-        $redirect = $this->resultRedirectFactory->create();
         $data = $this->getRequest()->getPostValue();
         if (!$data) {
-            return $redirect->setPath('*/*/');
+            return $this->resultRedirectFactory->create()->setPath('*/*/');
         }
 
         $id = (int)($data[ExistingMethodInterface::METHOD_ID] ?? 0);
-        try {
-            $method = $id ? $this->repository->getById($id) : $this->methodFactory->create();
 
-            $shippingMethods = array_values(array_filter(
-                array_map('strval', (array)($data[ExistingMethodInterface::SHIPPING_METHODS] ?? []))
+        return $this->saveAndRedirect(
+            fn () => $this->saveMethod($data, $id)->getId(),
+            $data,
+            $id,
+            __('The existing method has been saved.'),
+            __('This existing method no longer exists.'),
+            __('Something went wrong while saving the existing method.')
+        );
+    }
+
+    /**
+     * Save the posted existing method.
+     *
+     * @param array $data
+     * @param int $id
+     * @return ExistingMethodInterface
+     * @throws LocalizedException
+     */
+    private function saveMethod(array $data, int $id): ExistingMethodInterface
+    {
+        $method = $id ? $this->repository->getById($id) : $this->methodFactory->create();
+
+        $shippingMethods = array_values(array_filter(
+            array_map('strval', (array)($data[ExistingMethodInterface::SHIPPING_METHODS] ?? []))
+        ));
+        if (!$shippingMethods) {
+            throw new LocalizedException(__('"%1" is required.', __('Shipping Methods')));
+        }
+        $unavailable = $this->shippingMethodsSource->getUnavailableCodes($shippingMethods);
+        if ($unavailable) {
+            throw new LocalizedException(__(
+                'No active carrier offers these shipping methods: %1.',
+                implode(', ', $unavailable)
             ));
-            if (!$shippingMethods) {
-                throw new LocalizedException(__('"%1" is required.', __('Shipping Methods')));
-            }
-            $unavailable = $this->shippingMethodsSource->getUnavailableCodes($shippingMethods);
-            if ($unavailable) {
-                throw new LocalizedException(__(
-                    'No active carrier offers these shipping methods: %1.',
-                    implode(', ', $unavailable)
-                ));
-            }
-
-            $method->setName($this->toRequiredString($data[ExistingMethodInterface::NAME] ?? '', 'Name'))
-                ->setCarrierTitle(trim((string)($data[ExistingMethodInterface::CARRIER_TITLE] ?? '')) ?: null)
-                ->setMethodTitle(trim((string)($data[ExistingMethodInterface::METHOD_TITLE] ?? '')) ?: null)
-                ->setIsActive((bool)($data[ExistingMethodInterface::IS_ACTIVE] ?? true))
-                ->setActionType($this->toOption(
-                    $data[ExistingMethodInterface::ACTION_TYPE] ?? '',
-                    $this->actionTypeSource,
-                    'Action'
-                ))
-                ->setCalculationType($this->toOption(
-                    $data[ExistingMethodInterface::CALCULATION_TYPE] ?? '',
-                    $this->calculationTypeSource,
-                    'Calculation Type'
-                ))
-                ->setAmount($this->toNullableFloat($data[ExistingMethodInterface::AMOUNT] ?? null))
-                ->setSortOrder((int)($data[ExistingMethodInterface::SORT_ORDER] ?? 0))
-                ->setStopProcessing((bool)($data[ExistingMethodInterface::STOP_PROCESSING] ?? false))
-                ->setShippingMethods($shippingMethods)
-                ->setStoreIds($this->toStoreIds($data[ExistingMethodInterface::STORE_IDS] ?? []))
-                ->setRuleIds($this->toIdList($data[ExistingMethodInterface::RULE_IDS] ?? []));
-            $this->validateOverwriteAmount($method);
-
-            $this->repository->save($method);
-            $this->messageManager->addSuccessMessage(__('The existing method has been saved.'));
-            $this->dataPersistor->clear(self::PERSISTOR_KEY);
-
-            if ($this->getRequest()->getParam('back')) {
-                return $redirect->setPath('*/*/edit', ['id' => $method->getId()]);
-            }
-
-            return $redirect->setPath('*/*/');
-        } catch (NoSuchEntityException $e) {
-            $this->messageManager->addErrorMessage(__('This existing method no longer exists.'));
-            return $redirect->setPath('*/*/');
-        } catch (LocalizedException $e) {
-            $this->messageManager->addErrorMessage($e->getMessage());
-        } catch (\Exception $e) {
-            $this->messageManager->addExceptionMessage(
-                $e,
-                __('Something went wrong while saving the existing method.')
-            );
         }
 
-        $this->dataPersistor->set(self::PERSISTOR_KEY, $data);
+        $method->setName($this->toRequiredString($data[ExistingMethodInterface::NAME] ?? '', 'Name'))
+            ->setCarrierTitle(trim((string)($data[ExistingMethodInterface::CARRIER_TITLE] ?? '')) ?: null)
+            ->setMethodTitle(trim((string)($data[ExistingMethodInterface::METHOD_TITLE] ?? '')) ?: null)
+            ->setIsActive((bool)($data[ExistingMethodInterface::IS_ACTIVE] ?? true))
+            ->setActionType($this->toOption(
+                $data[ExistingMethodInterface::ACTION_TYPE] ?? '',
+                $this->actionTypeSource,
+                'Action'
+            ))
+            ->setCalculationType($this->toOption(
+                $data[ExistingMethodInterface::CALCULATION_TYPE] ?? '',
+                $this->calculationTypeSource,
+                'Calculation Type'
+            ))
+            ->setAmount($this->toNullableFloat($data[ExistingMethodInterface::AMOUNT] ?? null))
+            ->setSortOrder((int)($data[ExistingMethodInterface::SORT_ORDER] ?? 0))
+            ->setStopProcessing((bool)($data[ExistingMethodInterface::STOP_PROCESSING] ?? false))
+            ->setShippingMethods($shippingMethods)
+            ->setStoreIds($this->toStoreIds($data[ExistingMethodInterface::STORE_IDS] ?? []))
+            ->setRuleIds($this->toIdList($data[ExistingMethodInterface::RULE_IDS] ?? []));
+        $this->validateOverwriteAmount($method);
 
-        return $id ? $redirect->setPath('*/*/edit', ['id' => $id]) : $redirect->setPath('*/*/new');
+        $this->repository->save($method);
+
+        return $method;
     }
 
     /**

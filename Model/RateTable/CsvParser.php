@@ -49,45 +49,60 @@ class CsvParser
                 return ['methods' => [], 'errors' => [$columns]];
             }
 
-            $methods = [];
-            $errors = [];
-            $line = 1;
-            while (($cells = fgetcsv($handle, null, $delimiter, '"', '')) !== false) {
-                $line++;
-                if ($cells === [null] || !array_filter($cells, static fn ($cell) => trim((string)$cell) !== '')) {
-                    continue;
-                }
-
-                $values = [];
-                foreach ($columns as $index => $key) {
-                    $values[$key] = trim((string)($cells[$index] ?? ''));
-                }
-
-                $row = $this->readRow($values, $line, $errors);
-                if ($row === null) {
-                    continue;
-                }
-
-                $method = $row['method'];
-                if (!isset($methods[$method])) {
-                    $methods[$method] = ['carriers' => $row['carriers'], 'rows' => []];
-                } elseif ($methods[$method]['carriers'] !== $row['carriers']) {
-                    $errors[] = __(
-                        'Line %1: method "%2" is listed with other carriers on a previous line; '
-                        . 'every line of a method must have the same carriers.',
-                        $line,
-                        $method
-                    );
-                    continue;
-                }
-                $methods[$method]['rows'][] = $row['data'];
-            }
+            ['methods' => $methods, 'errors' => $errors] = $this->readLines($handle, $delimiter, $columns);
         } finally {
             fclose($handle);
         }
 
         if (!$methods && !$errors) {
             $errors[] = __('The file has no rate lines.');
+        }
+
+        return ['methods' => $methods, 'errors' => $errors];
+    }
+
+    /**
+     * Rows after the header grouped by method, and the errors of the invalid lines.
+     *
+     * @param resource $handle positioned after the header
+     * @param string $delimiter
+     * @param array $columns column key by cell index
+     * @return array{methods: array<string, array{carriers: string[], rows: array[]}>, errors: Phrase[]}
+     */
+    private function readLines($handle, string $delimiter, array $columns): array
+    {
+        $methods = [];
+        $errors = [];
+        $line = 1;
+        while (($cells = fgetcsv($handle, null, $delimiter, '"', '')) !== false) {
+            $line++;
+            if ($cells === [null] || !array_filter($cells, static fn ($cell) => trim((string)$cell) !== '')) {
+                continue;
+            }
+
+            $values = [];
+            foreach ($columns as $index => $key) {
+                $values[$key] = trim((string)($cells[$index] ?? ''));
+            }
+
+            $row = $this->readRow($values, $line, $errors);
+            if ($row === null) {
+                continue;
+            }
+
+            $method = $row['method'];
+            if (!isset($methods[$method])) {
+                $methods[$method] = ['carriers' => $row['carriers'], 'rows' => []];
+            } elseif ($methods[$method]['carriers'] !== $row['carriers']) {
+                $errors[] = __(
+                    'Line %1: method "%2" is listed with other carriers on a previous line; '
+                    . 'every line of a method must have the same carriers.',
+                    $line,
+                    $method
+                );
+                continue;
+            }
+            $methods[$method]['rows'][] = $row['data'];
         }
 
         return ['methods' => $methods, 'errors' => $errors];
@@ -145,23 +160,7 @@ class CsvParser
             $errors[] = __('Line %1: the carrier is empty.', $line);
         }
 
-        $country = strtoupper($values['country'] ?? '');
-        $country = $country === '*' ? '' : $country;
-        if ($country !== '' && !preg_match('/^[A-Z]{2}$/', $country)) {
-            $errors[] = __('Line %1: "%2" is not a two-letter country code such as BR.', $line, $values['country']);
-        }
-
-        $data = [
-            'dest_country_id' => $country,
-            'postcode_from' => $values['postcode_from'] ?? '',
-            'postcode_to' => $values['postcode_to'] ?? '',
-        ];
-        foreach (['postcode_from', 'postcode_to'] as $key) {
-            if (strlen($data[$key]) > 20) {
-                $errors[] = __('Line %1: the postcode "%2" is too long.', $line, $data[$key]);
-            }
-        }
-
+        $data = $this->readDestination($values, $line, $errors);
         foreach (['weight', 'subtotal'] as $range) {
             $from = $this->readNumber($values, $range . '_from', $line, $errors);
             $to = $this->readNumber($values, $range . '_to', $line, $errors);
@@ -172,13 +171,7 @@ class CsvParser
             $data[$range . '_to'] = $to;
         }
 
-        $countBeforePrice = count($errors);
-        $data['price'] = $this->readNumber($values, 'price', $line, $errors);
-        if ($data['price'] === null && count($errors) === $countBeforePrice) {
-            $errors[] = __('Line %1: the price is empty. Use 0 for free shipping.', $line);
-        } elseif ($data['price'] !== null && $data['price'] < 0) {
-            $errors[] = __('Line %1: the price cannot be negative.', $line);
-        }
+        $data['price'] = $this->readPrice($values, $line, $errors);
 
         try {
             $data['delivery_time'] = $this->format->parseDeliveryTime($values['delivery_time'] ?? '');
@@ -191,6 +184,57 @@ class CsvParser
         }
 
         return count($errors) === $count ? ['method' => $method, 'carriers' => $carriers, 'data' => $data] : null;
+    }
+
+    /**
+     * Country and postcode range of a row, adding their errors.
+     *
+     * @param array $values cell values by column key
+     * @param int $line
+     * @param Phrase[] $errors
+     * @return array{dest_country_id: string, postcode_from: string, postcode_to: string}
+     */
+    private function readDestination(array $values, int $line, array &$errors): array
+    {
+        $country = strtoupper($values['country'] ?? '');
+        $country = $country === '*' ? '' : $country;
+        if ($country !== '' && !preg_match('/^[A-Z]{2}$/', $country)) {
+            $errors[] = __('Line %1: "%2" is not a two-letter country code such as BR.', $line, $values['country']);
+        }
+
+        $destination = [
+            'dest_country_id' => $country,
+            'postcode_from' => $values['postcode_from'] ?? '',
+            'postcode_to' => $values['postcode_to'] ?? '',
+        ];
+        foreach (['postcode_from', 'postcode_to'] as $key) {
+            if (strlen($destination[$key]) > 20) {
+                $errors[] = __('Line %1: the postcode "%2" is too long.', $line, $destination[$key]);
+            }
+        }
+
+        return $destination;
+    }
+
+    /**
+     * Price of a row, or null when empty or invalid; adds the error for those and for a negative price.
+     *
+     * @param array $values cell values by column key
+     * @param int $line
+     * @param Phrase[] $errors
+     * @return float|null
+     */
+    private function readPrice(array $values, int $line, array &$errors): ?float
+    {
+        $count = count($errors);
+        $price = $this->readNumber($values, 'price', $line, $errors);
+        if ($price === null && count($errors) === $count) {
+            $errors[] = __('Line %1: the price is empty. Use 0 for free shipping.', $line);
+        } elseif ($price !== null && $price < 0) {
+            $errors[] = __('Line %1: the price cannot be negative.', $line);
+        }
+
+        return $price;
     }
 
     /**

@@ -13,16 +13,17 @@ use Magento\Framework\App\Action\HttpPostActionInterface;
 use Magento\Framework\App\Request\DataPersistorInterface;
 use Magento\Framework\Controller\Result\Redirect;
 use Magento\Framework\Exception\LocalizedException;
-use Magento\Framework\Exception\NoSuchEntityException;
 use WillSco\EasyShippingRulesM2\Api\CustomMethodRepositoryInterface;
 use WillSco\EasyShippingRulesM2\Api\Data\CustomMethodInterface;
 use WillSco\EasyShippingRulesM2\Api\Data\CustomMethodInterfaceFactory;
 use WillSco\EasyShippingRulesM2\Controller\Adminhtml\FormDataTrait;
+use WillSco\EasyShippingRulesM2\Controller\Adminhtml\SaveActionTrait;
 use WillSco\EasyShippingRulesM2\Model\Source\CalculationType;
 
 class Save extends Action implements HttpPostActionInterface
 {
     use FormDataTrait;
+    use SaveActionTrait;
 
     public const ADMIN_RESOURCE = 'WillSco_EasyShippingRulesM2::custom_method';
     public const PERSISTOR_KEY = 'willsco_esr_custom_method';
@@ -40,7 +41,7 @@ class Save extends Action implements HttpPostActionInterface
         Context $context,
         private readonly CustomMethodRepositoryInterface $repository,
         private readonly CustomMethodInterfaceFactory $methodFactory,
-        private readonly DataPersistorInterface $dataPersistor,
+        protected readonly DataPersistorInterface $dataPersistor,
         private readonly CalculationType $calculationTypeSource
     ) {
         parent::__construct($context);
@@ -53,57 +54,58 @@ class Save extends Action implements HttpPostActionInterface
      */
     public function execute()
     {
-        $redirect = $this->resultRedirectFactory->create();
         $data = $this->getRequest()->getPostValue();
         if (!$data) {
-            return $redirect->setPath('*/*/');
+            return $this->resultRedirectFactory->create()->setPath('*/*/');
         }
 
         $id = (int)($data[CustomMethodInterface::METHOD_ID] ?? 0);
-        try {
-            $method = $id ? $this->repository->getById($id) : $this->methodFactory->create();
-            $carrierIds = $this->toIdList($data[CustomMethodInterface::CARRIER_IDS] ?? []);
-            if (!$carrierIds) {
-                throw new LocalizedException(__('"%1" is required.', __('Carriers')));
-            }
 
-            $method->setCarrierIds($carrierIds)
-                ->setName($this->toRequiredString($data[CustomMethodInterface::NAME] ?? '', 'Name'))
-                ->setIsActive((bool)($data[CustomMethodInterface::IS_ACTIVE] ?? true))
-                ->setCalculationType($this->toOption(
-                    $data[CustomMethodInterface::CALCULATION_TYPE] ?? '',
-                    $this->calculationTypeSource,
-                    'Calculation Type'
-                ))
-                ->setAmount($this->toNullableFloat($data[CustomMethodInterface::AMOUNT] ?? null))
-                ->setStoreIds($this->toStoreIds($data[CustomMethodInterface::STORE_IDS] ?? []))
-                ->setRuleIds($this->toIdList($data[CustomMethodInterface::RULE_IDS] ?? []));
-            if (!$method->getRuleIds()
-                && $method->getCalculationType() !== CustomMethodInterface::CALCULATION_RATE_TABLE
-            ) {
-                throw new LocalizedException(__('"%1" is required.', __('Rules')));
-            }
+        return $this->saveAndRedirect(
+            fn () => $this->saveMethod($data, $id)->getId(),
+            $data,
+            $id,
+            __('The custom method has been saved.'),
+            __('This custom method no longer exists.'),
+            __('Something went wrong while saving the custom method.')
+        );
+    }
 
-            $this->repository->save($method);
-            $this->messageManager->addSuccessMessage(__('The custom method has been saved.'));
-            $this->dataPersistor->clear(self::PERSISTOR_KEY);
-
-            if ($this->getRequest()->getParam('back')) {
-                return $redirect->setPath('*/*/edit', ['id' => $method->getId()]);
-            }
-
-            return $redirect->setPath('*/*/');
-        } catch (NoSuchEntityException $e) {
-            $this->messageManager->addErrorMessage(__('This custom method no longer exists.'));
-            return $redirect->setPath('*/*/');
-        } catch (LocalizedException $e) {
-            $this->messageManager->addErrorMessage($e->getMessage());
-        } catch (\Exception $e) {
-            $this->messageManager->addExceptionMessage($e, __('Something went wrong while saving the custom method.'));
+    /**
+     * Save the posted custom method.
+     *
+     * @param array $data
+     * @param int $id
+     * @return CustomMethodInterface
+     * @throws LocalizedException
+     */
+    private function saveMethod(array $data, int $id): CustomMethodInterface
+    {
+        $method = $id ? $this->repository->getById($id) : $this->methodFactory->create();
+        $carrierIds = $this->toIdList($data[CustomMethodInterface::CARRIER_IDS] ?? []);
+        if (!$carrierIds) {
+            throw new LocalizedException(__('"%1" is required.', __('Carriers')));
         }
 
-        $this->dataPersistor->set(self::PERSISTOR_KEY, $data);
+        $method->setCarrierIds($carrierIds)
+            ->setName($this->toRequiredString($data[CustomMethodInterface::NAME] ?? '', 'Name'))
+            ->setIsActive((bool)($data[CustomMethodInterface::IS_ACTIVE] ?? true))
+            ->setCalculationType($this->toOption(
+                $data[CustomMethodInterface::CALCULATION_TYPE] ?? '',
+                $this->calculationTypeSource,
+                'Calculation Type'
+            ))
+            ->setAmount($this->toNullableFloat($data[CustomMethodInterface::AMOUNT] ?? null))
+            ->setStoreIds($this->toStoreIds($data[CustomMethodInterface::STORE_IDS] ?? []))
+            ->setRuleIds($this->toIdList($data[CustomMethodInterface::RULE_IDS] ?? []));
+        if (!$method->getRuleIds()
+            && $method->getCalculationType() !== CustomMethodInterface::CALCULATION_RATE_TABLE
+        ) {
+            throw new LocalizedException(__('"%1" is required.', __('Rules')));
+        }
 
-        return $id ? $redirect->setPath('*/*/edit', ['id' => $id]) : $redirect->setPath('*/*/new');
+        $this->repository->save($method);
+
+        return $method;
     }
 }
