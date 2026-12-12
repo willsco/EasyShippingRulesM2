@@ -17,6 +17,7 @@ use Magento\Store\Model\ScopeInterface;
 use WillSco\EasyShippingRulesM2\Api\Data\CustomMethodInterface;
 use WillSco\EasyShippingRulesM2\Api\Data\ExistingMethodInterface;
 use WillSco\EasyShippingRulesM2\Api\Data\MethodInterface;
+use WillSco\EasyShippingRulesM2\Api\Data\RuleInterface;
 use WillSco\EasyShippingRulesM2\Model\Carrier;
 use WillSco\EasyShippingRulesM2\Model\CustomMethod;
 use WillSco\EasyShippingRulesM2\Model\ExistingMethod;
@@ -106,10 +107,6 @@ class RateProcessor
             return [];
         }
 
-        $limitCarriers = $request->getLimitCarrier() ? (array)$request->getLimitCarrier() : null;
-        // Free shipping granted by a Cart Price Rule zeroes custom methods, as native carriers do.
-        $freeShipping = (bool)$request->getFreeShipping();
-
         /** @var CustomMethod[] $methods */
         $methods = $this->customMethodCollectionFactory->create()
             ->addActiveFilter()
@@ -121,20 +118,8 @@ class RateProcessor
             return [];
         }
 
-        $tableRates = $this->rateTableRates($methods, $request);
-        $prices = [];
-        $titles = [];
-        foreach ($methods as $method) {
-            $methodId = (int)$method->getId();
-            $price = $this->getPrice($method, $request, $address, $tableRates);
-            if ($price !== null) {
-                $prices[$methodId] = $freeShipping ? 0.0 : $price;
-                $titles[$methodId] = $this->deliveryTimeFormatter->format(
-                    (string)$method->getName(),
-                    $tableRates[$methodId]['delivery_time'] ?? ''
-                );
-            }
-        }
+        $offers = $this->getOffers($methods, $request, $address);
+        $limitCarriers = $request->getLimitCarrier() ? (array)$request->getLimitCarrier() : null;
 
         // One rate per method and carrier, grouped by carrier position.
         $rates = [];
@@ -146,24 +131,68 @@ class RateProcessor
 
             foreach ($methods as $method) {
                 $methodId = (int)$method->getId();
-                if (!isset($prices[$methodId]) || !in_array($carrierId, $method->getCarrierIds(), true)) {
-                    continue;
+                if (isset($offers[$methodId]) && in_array($carrierId, $method->getCarrierIds(), true)) {
+                    $rates[] = $this->createRate($carrierCode, $carrier, $methodId, $offers[$methodId]);
                 }
-
-                /** @var Method $rate */
-                $rate = $this->rateMethodFactory->create();
-                $rate->setCarrier($carrierCode);
-                $rate->setCarrierTitle($carrier->getName());
-                $rate->setMethod($this->carrierCode->buildMethod($methodId));
-                $rate->setMethodTitle($titles[$methodId]);
-                $rate->setPrice($prices[$methodId]);
-                $rate->setCost($prices[$methodId]);
-
-                $rates[] = $rate;
             }
         }
 
         return $rates;
+    }
+
+    /**
+     * Price and title of each custom method that applies to the cart, by method ID.
+     *
+     * @param CustomMethod[] $methods
+     * @param RateRequest $request
+     * @param Address $address
+     * @return array<int, array{price: float, title: string}>
+     */
+    private function getOffers(array $methods, RateRequest $request, Address $address): array
+    {
+        // Free shipping granted by a Cart Price Rule zeroes custom methods, as native carriers do.
+        $freeShipping = (bool)$request->getFreeShipping();
+        $tableRates = $this->rateTableRates($methods, $request);
+
+        $offers = [];
+        foreach ($methods as $method) {
+            $methodId = (int)$method->getId();
+            $price = $this->getPrice($method, $request, $address, $tableRates);
+            if ($price !== null) {
+                $offers[$methodId] = [
+                    'price' => $freeShipping ? 0.0 : $price,
+                    'title' => $this->deliveryTimeFormatter->format(
+                        (string)$method->getName(),
+                        $tableRates[$methodId]['delivery_time'] ?? ''
+                    ),
+                ];
+            }
+        }
+
+        return $offers;
+    }
+
+    /**
+     * Rate of a custom method for one carrier.
+     *
+     * @param string $carrierCode
+     * @param Carrier $carrier
+     * @param int $methodId
+     * @param array $offer price and title of the method
+     * @return Method
+     */
+    private function createRate(string $carrierCode, Carrier $carrier, int $methodId, array $offer): Method
+    {
+        /** @var Method $rate */
+        $rate = $this->rateMethodFactory->create();
+        $rate->setCarrier($carrierCode);
+        $rate->setCarrierTitle($carrier->getName());
+        $rate->setMethod($this->carrierCode->buildMethod($methodId));
+        $rate->setMethodTitle($offer['title']);
+        $rate->setPrice($offer['price']);
+        $rate->setCost($offer['price']);
+
+        return $rate;
     }
 
     /**
@@ -255,60 +284,95 @@ class RateProcessor
         /** @var ExistingMethod $method */
         foreach ($methods as $method) {
             $rule = $this->ruleValidator->getFirstValidRule($method->getRuleIds(), $address);
-            if ($rule === null) {
-                continue;
+            if ($rule !== null) {
+                $rates = $this->applyExistingMethod($method, $rule, $rates, $request, $locked);
             }
-
-            $changed = [];
-            foreach ($rates as $rate) {
-                if (!$rate instanceof Method
-                    || isset($locked[$this->rateCode($rate)])
-                    || !$this->matches($method, $rate)
-                ) {
-                    $changed[] = $rate;
-                    continue;
-                }
-
-                if ($method->getActionType() === ExistingMethodInterface::ACTION_HIDE) {
-                    continue;
-                }
-
-                if ($method->isStopProcessing()) {
-                    $locked[$this->rateCode($rate)] = true;
-                }
-
-                // The result still holds the original rate until the swap.
-                $rate = clone $rate;
-                if ($method->getCarrierTitle() !== null) {
-                    $rate->setCarrierTitle($method->getCarrierTitle());
-                }
-                if ($method->getMethodTitle() !== null) {
-                    $rate->setMethodTitle($method->getMethodTitle());
-                }
-
-                // Overwriting with no value anywhere would silently make the rate free: keep its price.
-                if ($method->getActionType() === ExistingMethodInterface::ACTION_OVERWRITE
-                    && $method->getAmount() === null
-                    && $rule->getAmount() === null
-                ) {
-                    $changed[] = $rate;
-                    continue;
-                }
-
-                $ratePrice = (float)$rate->getPrice();
-                $amount = $this->priceCalculator->calculate($method, $rule, $request, $ratePrice);
-                $rate->setPrice(match ($method->getActionType()) {
-                    ExistingMethodInterface::ACTION_SURCHARGE => $ratePrice + $amount,
-                    ExistingMethodInterface::ACTION_DISCOUNT => max($ratePrice - $amount, 0.0),
-                    default => $amount,
-                });
-
-                $changed[] = $rate;
-            }
-            $rates = $changed;
         }
 
         return $rates;
+    }
+
+    /**
+     * Apply one existing method, whose rule is valid, to the rates it targets.
+     *
+     * @param ExistingMethod $method
+     * @param RuleInterface $rule
+     * @param array $rates rates and carrier errors
+     * @param RateRequest $request
+     * @param array $locked rate codes no longer changed; receives the ones this method locks
+     * @return array
+     */
+    private function applyExistingMethod(
+        ExistingMethod $method,
+        RuleInterface $rule,
+        array $rates,
+        RateRequest $request,
+        array &$locked
+    ): array {
+        $changed = [];
+        foreach ($rates as $rate) {
+            if (!$rate instanceof Method
+                || isset($locked[$this->rateCode($rate)])
+                || !$this->matches($method, $rate)
+            ) {
+                $changed[] = $rate;
+                continue;
+            }
+
+            if ($method->getActionType() === ExistingMethodInterface::ACTION_HIDE) {
+                continue;
+            }
+
+            if ($method->isStopProcessing()) {
+                $locked[$this->rateCode($rate)] = true;
+            }
+            $changed[] = $this->applyAction($method, $rule, $rate, $request);
+        }
+
+        return $changed;
+    }
+
+    /**
+     * Copy of the rate with the method titles and price action applied.
+     *
+     * @param ExistingMethod $method
+     * @param RuleInterface $rule
+     * @param Method $rate
+     * @param RateRequest $request
+     * @return Method
+     */
+    private function applyAction(
+        ExistingMethod $method,
+        RuleInterface $rule,
+        Method $rate,
+        RateRequest $request
+    ): Method {
+        // The result still holds the original rate until the swap.
+        $rate = clone $rate;
+        if ($method->getCarrierTitle() !== null) {
+            $rate->setCarrierTitle($method->getCarrierTitle());
+        }
+        if ($method->getMethodTitle() !== null) {
+            $rate->setMethodTitle($method->getMethodTitle());
+        }
+
+        // Overwriting with no value anywhere would silently make the rate free: keep its price.
+        if ($method->getActionType() === ExistingMethodInterface::ACTION_OVERWRITE
+            && $method->getAmount() === null
+            && $rule->getAmount() === null
+        ) {
+            return $rate;
+        }
+
+        $ratePrice = (float)$rate->getPrice();
+        $amount = $this->priceCalculator->calculate($method, $rule, $request, $ratePrice);
+        $rate->setPrice(match ($method->getActionType()) {
+            ExistingMethodInterface::ACTION_SURCHARGE => $ratePrice + $amount,
+            ExistingMethodInterface::ACTION_DISCOUNT => max($ratePrice - $amount, 0.0),
+            default => $amount,
+        });
+
+        return $rate;
     }
 
     /**

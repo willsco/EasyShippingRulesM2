@@ -340,33 +340,18 @@ class Simulator
         $result = [];
         /** @var CustomMethodInterface $method */
         foreach ($methods as $method) {
-            $isRateTable = $method->getCalculationType() === MethodInterface::CALCULATION_RATE_TABLE;
             $activeCarriers = array_values(array_filter(
                 array_map(static fn (int $id) => $carriers[$id] ?? null, $method->getCarrierIds()),
                 static fn (?Carrier $carrier) => $carrier !== null && $carrier->isActive()
             ));
-
-            $reason = $isRateTable && !$method->getRuleIds()
-                ? $this->statusReason($method, $storeId)
-                : $this->commonReason($method, $address, $storeId);
-            if ($reason === null && !$activeCarriers) {
-                $reason = __('None of its carriers is enabled.');
-            }
-            if ($reason === null && $defaultRuleBlocks) {
-                $reason = __('The Default Rule is not valid for this cart.');
-            }
-            if ($reason === null && $isRateTable && !isset($tableRates[(int)$method->getId()])) {
-                $reason = __('No line of its rate table matches this destination, weight and subtotal.');
-            }
-
-            $details = $reason ?? $this->validRuleText($method, $address);
-            if ($reason === null && $isRateTable) {
-                // Kept as phrases: they are rendered after the store emulation, in the admin locale.
-                $price = $tableRates[(int)$method->getId()]['price'];
-                $details = $details === ''
-                    ? __('Rate table price: %1.', $price)
-                    : __('%1 Rate table price: %2.', $details, $price);
-            }
+            $reason = $this->customMethodReason(
+                $method,
+                $address,
+                $storeId,
+                $activeCarriers !== [],
+                $defaultRuleBlocks,
+                $tableRates
+            );
 
             $result[] = [
                 'id' => (int)$method->getId(),
@@ -381,11 +366,73 @@ class Simulator
                     $activeCarriers
                 )),
                 'applied' => $reason === null,
-                'reason' => $details,
+                'reason' => $reason ?? $this->customMethodRuleText($method, $address, $tableRates),
             ];
         }
 
         return $result;
+    }
+
+    /**
+     * Why a custom method is not offered, or null when it is.
+     *
+     * @param CustomMethodInterface $method
+     * @param Address $address
+     * @param int $storeId
+     * @param bool $hasActiveCarrier
+     * @param bool $defaultRuleBlocks
+     * @param array $tableRates rate table price and delivery time by method ID
+     * @return Phrase|null
+     */
+    private function customMethodReason(
+        CustomMethodInterface $method,
+        Address $address,
+        int $storeId,
+        bool $hasActiveCarrier,
+        bool $defaultRuleBlocks,
+        array $tableRates
+    ): ?Phrase {
+        $isRateTable = $method->getCalculationType() === MethodInterface::CALCULATION_RATE_TABLE;
+        $reason = $isRateTable && !$method->getRuleIds()
+            ? $this->statusReason($method, $storeId)
+            : $this->commonReason($method, $address, $storeId);
+        if ($reason === null && !$hasActiveCarrier) {
+            $reason = __('None of its carriers is enabled.');
+        }
+        if ($reason === null && $defaultRuleBlocks) {
+            $reason = __('The Default Rule is not valid for this cart.');
+        }
+        if ($reason === null && $isRateTable && !isset($tableRates[(int)$method->getId()])) {
+            $reason = __('No line of its rate table matches this destination, weight and subtotal.');
+        }
+
+        return $reason;
+    }
+
+    /**
+     * Rule text of an offered custom method, with the price of a rate table method.
+     *
+     * @param CustomMethodInterface $method
+     * @param Address $address
+     * @param array $tableRates rate table price and delivery time by method ID
+     * @return Phrase|string
+     */
+    private function customMethodRuleText(
+        CustomMethodInterface $method,
+        Address $address,
+        array $tableRates
+    ): Phrase|string {
+        $details = $this->validRuleText($method, $address);
+        if ($method->getCalculationType() !== MethodInterface::CALCULATION_RATE_TABLE) {
+            return $details;
+        }
+
+        // Kept as phrases: they are rendered after the store emulation, in the admin locale.
+        $price = $tableRates[(int)$method->getId()]['price'];
+
+        return $details === ''
+            ? __('Rate table price: %1.', $price)
+            : __('%1 Rate table price: %2.', $details, $price);
     }
 
     /**
@@ -455,10 +502,18 @@ class Simulator
      */
     private function commonReason(MethodInterface $method, Address $address, int $storeId): ?Phrase
     {
-        $reason = $this->statusReason($method, $storeId);
-        if ($reason !== null) {
-            return $reason;
-        }
+        return $this->statusReason($method, $storeId) ?? $this->ruleReason($method, $address);
+    }
+
+    /**
+     * Reason when the method has no valid rule for the cart, else null.
+     *
+     * @param MethodInterface $method
+     * @param Address $address
+     * @return Phrase|null
+     */
+    private function ruleReason(MethodInterface $method, Address $address): ?Phrase
+    {
         if (!$method->getRuleIds()) {
             return __('The method has no rules.');
         }

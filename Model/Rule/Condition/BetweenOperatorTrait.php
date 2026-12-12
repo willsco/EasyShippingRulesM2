@@ -89,11 +89,10 @@ trait BetweenOperatorTrait
             return parent::validateAttribute($validatedValue);
         }
 
-        if (!is_scalar($validatedValue) || $validatedValue === '') {
-            return false;
-        }
-
-        $range = $this->getBetweenOperator()->parseRange((string)$this->getValueParsed());
+        // Neither operator matches an empty value or an invalid range.
+        $range = is_scalar($validatedValue) && $validatedValue !== ''
+            ? $this->getBetweenOperator()->parseRange((string)$this->getValueParsed())
+            : null;
         if ($range === null) {
             return false;
         }
